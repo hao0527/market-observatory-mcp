@@ -4,6 +4,14 @@
 
 无需在本地电脑持续运行采集程序，也不需要在源码中填写行情 API 密钥。公共行情接口可能延迟、限流或变更，本项目不承诺交易所授权实时行情。
 
+## 布油报价与诊断（1.7.0）
+
+`get_market_snapshot` 的布油项保留请求代码 `requested_symbol`，并用 `actual_symbol` 标明实际报价。Yahoo 的 `BZ=F` 对应 NYMEX 布油连续期货。Yahoo 限流或报价过期时，优先核对 Farmbucks / DTN 的 NYMEX 指定交割月报价。仅在两端均确认同一交割月时标记 `contract_match=exact`；否则报告中列出已识别的指定月。期货不可用而采用新浪 `hf_OIL` 时，按 CFD 参考价展示。各来源只与自身提供的前值比较。
+
+期货时效按芝加哥常规时段和供应商时间判断，特殊休市未核实。新浪 CFD 单独按报价年龄判断。快照的 `quality_flags` 统计换品种、过期、故障缓存，三项可以重叠。`get_market_history({id:"brent"})` 在 `futures_history` 单列指定月日线及来源；引用前检查日期、状态和合约。
+
+`get_brent_diagnostics({days:7,window:"premarket"})` 汇总北京时间 09:00 至 09:29 的 MCP 快照，可改用 `window:"all"` 查询全天。记录从本版本部署后开始，按调用次数统计，保留 14 天。仪表盘轮询不会生成这类诊断记录。
+
 ## 在 GPT Work 中复现
 
 1. 在支持 Work 的 ChatGPT 账号中启用 **Sites**。
@@ -81,7 +89,7 @@
 - `freshness`：交易时段 / 日历与时效提示；已核实范围之外返回 `unknown`。
 - `instrument_changed=true`：备用源改变了品种口径，不能直接拼接为相同合约的历史。
 
-黄金优先为新浪 / 汇通网伦敦金现货 CFD；Gold API 备用源没有同源前值，日变化留空。布油的新浪备用源为 CFD，区别于 Yahoo 的近月连续期货。VIX / VXN 统一读取已完成日线。VIX 的独立备源严格限定为 Investing 非 CFD 的 CBOE 指数日线；官方日线文件与收盘观测的核验结果分开返回，旧日期继续标 stale。
+黄金优先为新浪 / 汇通网伦敦金现货 CFD；Gold API 备用源没有同源前值，日变化留空。布油的指定月期货和 CFD 备用路径见上方布油说明。VIX / VXN 统一读取已完成日线。VIX 的独立备源严格限定为 Investing 非 CFD 的 CBOE 指数日线；官方日线文件与收盘观测的核验结果分开返回，旧日期继续标 stale。
 
 ## 技术与运行
 

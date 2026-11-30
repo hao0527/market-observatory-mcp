@@ -1,3 +1,4 @@
+import {runWithBrentDiagnostics} from '../db/brent-diagnostics';
 import {createQuoteCache} from '../db/cache';
 import {runWithQuoteCache} from '../lib/quote-cache';
 import {createSecurityArchive} from '../db/security-archive';
@@ -27,7 +28,7 @@ const worker = {
         },
       };
     }
-    return runWithSecurityArchive(createSecurityArchive(env.DB), () => runWithQuoteCache(createQuoteCache(env.DB), () => runWithConnectorBinding(binding, () => handler.fetch(request, env, ctx))));
+    return runWithBrentDiagnostics(env.DB, () => runWithSecurityArchive(createSecurityArchive(env.DB), () => runWithQuoteCache(createQuoteCache(env.DB), () => runWithConnectorBinding(binding, () => handler.fetch(request, env, ctx)))));
   },
 };
 

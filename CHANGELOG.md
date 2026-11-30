@@ -1,3 +1,9 @@
+# 1.7.0 — 布油实际合约、时效与盘前诊断
+
+- 新增 NYMEX 指定月备用行情和独立期货日线。报告可分别展示连续期货、指定月和 CFD。
+- 快照增加质量标记计数；布油时效区分 CME 常规交易时段与 CFD 报价年龄。
+- D1 新增盘前取数观测，MCP 增加只读查询工具 `get_brent_diagnostics`。
+
 # 1.6.4 — 快照时间、质量汇总与全量待补采发现
 
 - 顶层fetched_at纠正为latest_fetched_at兼容别名，新增oldest_fetched_at/generated_at；缓存读取不重新标注成功采集时间，前端本次返回使用retrieved_at。

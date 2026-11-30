@@ -15,6 +15,13 @@
       "when": 1793894310309,
       "tag": "0001_noisy_lyja",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796014630478,
+      "tag": "0002_brent_snapshot_diagnostics",
+      "breakpoints": true
     }
   ]
 }

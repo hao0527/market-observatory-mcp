@@ -2,6 +2,7 @@ import {fetchAsianBatch,parseAsianIndex} from './index-sources';
 import {historyState,resolveHistory} from './history';
 import {temporalMetadata} from './time-metadata';
 import {backupQuote,fetchSinaBatch} from './backup-sources';
+import {independentBrentHistory,selectBrentFallback,yahooBrentCode} from './brent-futures';
 import {goldQuote} from './gold';
 import {fetchText,fetchJson,dataIssue,DataError} from './upstream';
 import {loadQuote} from './quote-cache';
@@ -14,7 +15,7 @@ export const catalog=[
  {id:'us10y',name:'美债 10 年期',group:'美债收益率',symbol:'10 Yr',unit:'%',kind:'treasury'},
  {id:'us30y',name:'美债 30 年期',group:'美债收益率',symbol:'30 Yr',unit:'%',kind:'treasury'},
  {id:'gold',name:'黄金参考报价',group:'商品',symbol:'hf_XAU',unit:'美元/盎司',kind:'commodity',primary_instrument:'gold_london_cfd',fallback_instrument:'gold_spot_indicative'},
- {id:'brent',name:'布伦特原油参考报价',group:'商品',symbol:'BZ=F',unit:'美元/桶',kind:'commodity',primary_instrument:'brent_front_month_continuous',fallback_instrument:'brent_sina_cfd',primary_description:'Yahoo BZ=F布伦特近月连续期货，非固定到期合约或官方结算价',fallback_description:'新浪hf_OIL布伦特CFD；不是已核实的同一期货合约',history_policy:'切换为CFD后不得拼接期货历史，不得冒充期货结算价'},
+ {id:'brent',name:'布伦特原油参考报价',group:'商品',symbol:'BZ=F',unit:'美元/桶',kind:'commodity',primary_instrument:'brent_front_month_continuous',fallback_instrument:'brent_sina_cfd',primary_description:'Yahoo BZ=F布伦特近月连续期货，非固定到期合约或官方结算价',fallback_chain:['nymex_bz_dated_futures','brent_sina_cfd'],fallback_description:'先检查 Farmbucks / DTN 指定月份 NYMEX BZ 期货，然后检查新浪 hf_OIL CFD',history_policy:'切换为CFD后不得拼接期货历史，不得冒充期货结算价'},
  {id:'sp500',name:'标普 500',group:'美股指数',symbol:'^GSPC',unit:'点',kind:'equity'},
  {id:'nasdaq',name:'纳斯达克综合',group:'美股指数',symbol:'^IXIC',unit:'点',kind:'equity'},
  {id:'dow',name:'道琼斯',group:'美股指数',symbol:'^DJI',unit:'点',kind:'equity'},
@@ -66,20 +67,33 @@ function metricLoader(item:Metric,sharedTreasury:()=>Promise<Awaited<ReturnType<
    let url=`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(item.symbol)}?interval=1d&range=1mo`;let q:any,parsed:any,fallback=false;
    try{
     try{q=await fetchJson(url);parsed=yahooQuote(q.data,item.symbol)}catch(error){if(dataIssue(error).http_status===429)throw error;url=url.replace('query1.','query2.');q=await fetchJson(url,{attempts:1});parsed=yahooQuote(q.data,item.symbol);fallback=true}
-    result={...parsed,source:'Yahoo Finance',source_url:url,data_type:item.id==='brent'?'front_month_futures_quote':'index_quote',quote_kind:item.id==='brent'?'continuous_front_month_futures':'index',instrument_id:item.id==='brent'?'brent_front_month_continuous':item.id,instrument_changed:false,provider_symbol:item.symbol,market_timezone:'market_timezone'in item?item.market_timezone:parsed.source_timezone,delay:'可能延迟；不承诺交易所实时行情',fetch_attempts:q.attempts,endpoint_fallback:fallback,...(item.id==='brent'?{contract_code:null,contract_expiry:null,contract_mapping:'continuous_front_month',contract_note:'BZ=F近月连续报价，非官方结算价；换月可能影响涨跌比较'}:{})};
+    result={...parsed,source:'Yahoo Finance',source_url:url,data_type:item.id==='brent'?'front_month_futures_quote':'index_quote',quote_kind:item.id==='brent'?'continuous_front_month_futures':'index',instrument_id:item.id==='brent'?'brent_front_month_continuous':item.id,instrument_changed:false,provider_symbol:item.symbol,market_timezone:'market_timezone'in item?item.market_timezone:parsed.source_timezone,delay:'可能延迟；不承诺交易所实时行情',fetch_attempts:q.attempts,endpoint_fallback:fallback,...(item.id==='brent'?{contract_code:yahooBrentCode(q.data.chart.result[0].meta),contract_expiry:null,provider_delay_minutes:Number.isFinite(q.data.chart.result[0].meta.exchangeDataDelayedBy)&&q.data.chart.result[0].meta.exchangeDataDelayedBy>=0?q.data.chart.result[0].meta.exchangeDataDelayedBy:null,contract_mapping:'continuous_front_month',contract_note:'BZ=F近月连续报价，非官方结算价；换月可能影响涨跌比较'}:{})};
+    if(item.id==='brent'&&qualifyQuote({...result,id:'brent'},'commodity').stale){
+     const issue={code:'STALE_QUOTE',message:'Yahoo期货行情时间过旧',source:'Yahoo Finance',source_url:url,retryable:false};
+     result=await selectBrentFallback(result,issue,()=>backupQuote('brent',issue,sinaShared));
+    }
     if(item.kind==='asian_equity'&&qualifyQuote(result,item.kind).stale){
      try{
       const candidate=parseAsianIndex(await(asianShared?asianShared():fetchAsianBatch()),item.id);
       if(Date.parse(candidate.as_of)>Date.parse(result.as_of))result={...candidate,fallback_used:true,primary_error:{code:'STALE_QUOTE',message:'Yahoo报价较旧，采用已核实同一指数的较新备用报价',retryable:false,source_url:url},source_transition:{...candidate.source_transition,reason:'newer_quote_available'}};
      }catch(error){result.backup_error=dataIssue(error)}
     }
-   }catch(error){result=item.kind==='asian_equity'?{...parseAsianIndex(await(asianShared?asianShared():fetchAsianBatch()),item.id),fallback_used:true,primary_error:dataIssue(error)}:await backupQuote(item.id,dataIssue(error),sinaShared)}
+   }catch(error){const issue=dataIssue(error,url);result=item.id==='brent'?await selectBrentFallback(null,issue,()=>backupQuote('brent',issue,sinaShared)):item.kind==='asian_equity'?{...parseAsianIndex(await(asianShared?asianShared():fetchAsianBatch()),item.id),fallback_used:true,primary_error:dataIssue(error)}:await backupQuote(item.id,dataIssue(error),sinaShared)}
   }
   return {...item,...result,fetched_at:(item.id==='vix'||item.id==='vxn')?result.fetched_at:new Date().toISOString()};
  };
 }
+/** Preserve instrument identity for both new quotes and pre-upgrade cache entries. */
+function brentSymbols(metric:any) {
+ const requested_symbol = 'BZ=F';
+ const actual_symbol = metric.value == null ? null : metric.provider_symbol
+   ?? (metric.instrument_id === 'brent_sina_cfd' ? 'hf_OIL'
+       : metric.instrument_id === 'brent_front_month_continuous' ? requested_symbol : null);
+ return {...metric, requested_symbol, actual_symbol, symbol:actual_symbol};
+}
 export function presentMetric(metric:any,includeHistory=false,includeRaw=false){
- const result={...historyState(temporalMetadata(metric),includeHistory||metric.history_requested===true),history_included:includeHistory};
+ const quote = metric.id === 'brent' ? brentSymbols(metric) : metric;
+ const result={...historyState(temporalMetadata(quote),includeHistory||metric.history_requested===true),history_included:includeHistory};
  if(!includeHistory)delete result.history;
  if(!includeRaw){delete result.raw_fields;delete result.raw_history_fields}
  return result;
@@ -97,7 +111,20 @@ export function snapshotMetadata(metrics:any[],generatedAt=new Date(Date.now()).
  const known=['available','degraded','stale','unavailable','partial','unknown'];
  return {generated_at:generatedAt,retrieved_at:generatedAt,fetched_at:latest,oldest_fetched_at:oldest,latest_fetched_at:latest,
   fetched_at_semantics:'Compatibility alias of latest_fetched_at: latest successful metric fetch in this bundle; oldest_fetched_at and per-metric timestamps describe mixed ages. generated_at is bundle assembly time.',
+  quality_flags:{
+   instrument_changed:metrics.filter(m=>m.instrument_changed===true).length,
+   stale:metrics.filter(m=>m.stale===true || m.quality==='stale').length,
+   degraded_cache:metrics.filter(m=>m.degraded===true || m.quality==='degraded').length,
+  },
   coverage:{available:counts.get('available')??0,degraded:counts.get('degraded')??0,stale:counts.get('stale')??0,unavailable:counts.get('unavailable')??0,partial:counts.get('partial')??0,unknown:counts.get('unknown')??0,other:[...counts].filter(([quality])=>!known.includes(quality)).reduce((n,[,count])=>n+count,0),total:metrics.length,by_quality:Object.fromEntries(counts)}};
+}
+async function historyForMetric(metric:any,refresh:boolean) {
+ if(metric.id!=='brent')return resolveHistory(metric,refresh);
+ const futures=await independentBrentHistory(metric,refresh);
+ if(metric.quote_kind==='dated_futures'&&futures.count&&futures.same_instrument_as_quote){
+  return {...historyState({...metric,history:futures.history,history_metadata:{source:futures.source,source_url:futures.source_url,series:futures.contract_code,instrument_id:futures.instrument_id,source_timezone:futures.market_timezone,delivery:futures.delivery,degraded:futures.degraded,fetched_at:futures.fetched_at,upstream_error:futures.upstream_error,data_type:'provider_daily_settlement'},history_error:futures.upstream_error??null},true),futures_history:futures};
+ }
+ return {...await resolveHistory(metric,refresh),futures_history:futures};
 }
 export async function snapshot(input:boolean|SnapshotOptions=false){
  const options:SnapshotOptions=typeof input==='boolean'?{refresh:input}:input;
@@ -105,7 +132,7 @@ export async function snapshot(input:boolean|SnapshotOptions=false){
  let sina:Promise<string>|undefined;const sinaShared=()=>sina??=fetchSinaBatch();
  let asian:Promise<any>|undefined;const asianShared=()=>asian??=fetchAsianBatch();
  let metrics=await Promise.all(catalog.map(item=>getMetric(item,options.refresh===true,shared,sinaShared,asianShared)));
- if(options.include_history)metrics=await Promise.all(metrics.map(m=>resolveHistory(m,options.refresh===true)));
+ if(options.include_history)metrics=await Promise.all(metrics.map(m=>historyForMetric(m,options.refresh===true)));
  return {schema_version:'1.5',...snapshotMetadata(metrics),cache_hit:metrics.every(m=>'delivery'in m&&m.delivery!=='upstream'),report_timezone:'Asia/Shanghai',volatility_date_consistency:volatilityDateConsistency(metrics),metrics:metrics.map(m=>presentMetric(m,options.include_history,options.include_raw)),notes:['逐项fetched_at为上游成功读取时间；retrieved_at为本次工具返回时间。','degraded表示上游失败后返回最近成功数据，不能当作新报价。','默认不附带历史及原始字段；历史通过get_market_history按需读取。','黄金及布油备用源instrument_changed=true时不可拼接为同一品种/合约历史；VIX/VXN备用源为日终值。']};
 }
 export async function marketHistory(id:string,refresh=false){
@@ -116,6 +143,6 @@ export async function marketHistory(id:string,refresh=false){
   return {...status,schema_version:'1.5',error:status.history_error,history_basis:null,history_note:'黄金当前来源不提供可比历史，不以期货替代'};
  }
  let treasury:ReturnType<typeof treasuryText>|undefined;const metric=await getMetric(item,refresh,()=>treasury??=treasuryText());
- const resolved=await resolveHistory(metric,refresh),result=presentMetric(resolved,true);
- return {...result,schema_version:'1.5',history_basis:result.history_available?item.kind==='treasury'?'official_daily_par_yield':'provider_daily_close':null,history_note:'quality仅为quote_quality的兼容别名；历史请读取history_quality及history_metadata。未收盘日线标forming，过期日线标stale，不与最新报价拼接或补算涨跌'};
+ const resolved=await historyForMetric(metric,refresh),result=presentMetric(resolved,true);
+ return {...result,schema_version:'1.5',history_basis:result.history_available?item.kind==='treasury'?'official_daily_par_yield':result.quote_kind==='dated_futures'?'provider_daily_settlement':'provider_daily_close':null,history_note:'quality仅为quote_quality的兼容别名；历史请读取history_quality及history_metadata。未收盘日线标forming，过期日线标stale，不与最新报价拼接或补算涨跌'};
 }

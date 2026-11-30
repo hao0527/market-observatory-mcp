@@ -20,3 +20,13 @@ export const securityArchiveJobs=sqliteTable('security_archive_jobs',{
 export const securityArchiveTasks=sqliteTable('security_archive_tasks',{
  jobId:text('job_id').notNull(),taskKey:text('task_key').notNull(),status:text('status').notNull(),payload:text('payload').notNull(),
 },t=>[primaryKey({columns:[t.jobId,t.taskKey]})]);
+
+export const brentSnapshotDiagnostics = sqliteTable('brent_snapshot_diagnostics', {
+ id:text('id').primaryKey(),
+ observedAt:text('observed_at').notNull(),
+ premarket:integer('premarket').notNull(),
+ payload:text('payload').notNull(),
+}, table=>[
+ index('brent_diag_time_idx').on(table.observedAt),
+ index('brent_diag_premarket_idx').on(table.premarket,table.observedAt),
+]);

@@ -5,9 +5,12 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import ts from 'typescript';
+import {testBrentDiagnostics} from './brent-diagnostics-cases.mjs';
 import {testHistoryQuality} from './history-quality-cases.mjs';
 import {testSecurityHistory} from './security-history-cases.mjs';
 import {testVolatility} from './volatility-cases.mjs';
+import {testBrentProvider} from './brent-provider-cases.mjs';
+import {testBrentFreshness} from './brent-freshness-cases.mjs';
 import {testSnapshotMetadata} from './snapshot-metadata-cases.mjs';
 const dir = await mkdtemp(join(tmpdir(), 'asset-data-test-'));
 const realFetch = globalThis.fetch;
@@ -25,12 +28,14 @@ try {
     ['lib/index-sources.ts','index-sources.mjs',{'./upstream':'./upstream.mjs'}],
     ['lib/tencent.ts', 'tencent.mjs', {'./upstream':'./upstream.mjs','./quote-cache':'./quote-cache.mjs','./freshness':'./freshness.mjs','./time-metadata':'./time-metadata.mjs'}],
     ['lib/gold.ts', 'gold.mjs', {'./tencent':'./tencent.mjs','./upstream':'./upstream.mjs'}],
+    ['lib/brent-futures.ts','brent-futures.mjs',{'./upstream':'./upstream.mjs','./freshness':'./freshness.mjs','./quote-cache':'./quote-cache.mjs'}],
     ['lib/backup-sources.ts','backup-sources.mjs',{'./upstream':'./upstream.mjs','./tencent':'./tencent.mjs'}],
     ['lib/history.ts','history.mjs',{'./volatility':'./volatility.mjs','./index-sources':'./index-sources.mjs','./backup-sources':'./backup-sources.mjs','./freshness':'./freshness.mjs','./time-metadata':'./time-metadata.mjs','./quote-cache':'./quote-cache.mjs','./upstream':'./upstream.mjs'}],
     ['lib/volatility.ts','volatility.mjs',{'./upstream':'./upstream.mjs','./backup-sources':'./backup-sources.mjs','./index-sources':'./index-sources.mjs','./freshness':'./freshness.mjs'}],
-    ['lib/market.ts', 'market.mjs', {'./volatility':'./volatility.mjs','./history':'./history.mjs','./index-sources':'./index-sources.mjs','./time-metadata':'./time-metadata.mjs','./backup-sources':'./backup-sources.mjs','./gold':'./gold.mjs','./upstream':'./upstream.mjs','./quote-cache':'./quote-cache.mjs','./freshness':'./freshness.mjs'}],
+    ['lib/market.ts', 'market.mjs', {'./brent-futures':'./brent-futures.mjs','./volatility':'./volatility.mjs','./history':'./history.mjs','./index-sources':'./index-sources.mjs','./time-metadata':'./time-metadata.mjs','./backup-sources':'./backup-sources.mjs','./gold':'./gold.mjs','./upstream':'./upstream.mjs','./quote-cache':'./quote-cache.mjs','./freshness':'./freshness.mjs'}],
     ['app/api/history/route.ts','api-history.mjs',{'@/lib/market':'./market.mjs','@/lib/upstream':'./upstream.mjs'}],
-    ['app/mcp/route.ts', 'mcp.mjs', {'@/lib/volatility':'./volatility.mjs','@/lib/security-archive':'./security-archive.mjs','@/lib/security-history':'./security-history.mjs','@/lib/market':'./market.mjs','@/lib/tencent':'./tencent.mjs','@/lib/freshness':'./freshness.mjs','@/lib/history':'./history.mjs','@/lib/upstream':'./upstream.mjs'}],
+    ['db/brent-diagnostics.ts','brent-diagnostics.mjs',{'../lib/upstream':'./upstream.mjs'}],
+    ['app/mcp/route.ts', 'mcp.mjs', {'@/db/brent-diagnostics':'./brent-diagnostics.mjs','@/lib/volatility':'./volatility.mjs','@/lib/security-archive':'./security-archive.mjs','@/lib/security-history':'./security-history.mjs','@/lib/market':'./market.mjs','@/lib/tencent':'./tencent.mjs','@/lib/freshness':'./freshness.mjs','@/lib/history':'./history.mjs','@/lib/upstream':'./upstream.mjs'}],
   ]) {
     let code = ts.transpileModule(await readFile(input, 'utf8'), {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
     for (const [from,to] of Object.entries(imports)) code = code.replaceAll(`'${from}'`, `'${to}'`).replaceAll(`"${from}"`, `"${to}"`);
@@ -41,15 +46,18 @@ try {
   const gold = await import(pathToFileURL(join(dir,'gold.mjs')));
   const cache = await import(pathToFileURL(join(dir,'quote-cache.mjs')));
   const freshness = await import(pathToFileURL(join(dir,'freshness.mjs')));
+  testBrentFreshness(freshness.freshness);
   const backups=await import(pathToFileURL(join(dir,'backup-sources.mjs')));
   const indexSources=await import(pathToFileURL(join(dir,'index-sources.mjs')));
   const timeMeta=await import(pathToFileURL(join(dir,'time-metadata.mjs')));
   const historyQuality=await import(pathToFileURL(join(dir,'history.mjs')));
   const market = await import(pathToFileURL(join(dir,'market.mjs')));
+  await testBrentProvider(await import(pathToFileURL(join(dir,'brent-futures.mjs'))),market,cache);
   const volatility = await import(pathToFileURL(join(dir,'volatility.mjs')));
   const upstream = await import(pathToFileURL(join(dir,'upstream.mjs')));
   const historyApi=await import(pathToFileURL(join(dir,'api-history.mjs')));
   const mcp = await import(pathToFileURL(join(dir,'mcp.mjs')));
+  await testBrentDiagnostics(await import(pathToFileURL(join(dir,'brent-diagnostics.mjs'))), mcp);
   const securityHistory = await import(pathToFileURL(join(dir,'security-history.mjs')));
   const securityCalendar = await import(pathToFileURL(join(dir,'security-calendar.mjs')));
   const fields = Array(90).fill('');

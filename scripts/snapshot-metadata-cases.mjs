@@ -21,6 +21,11 @@ export async function testSnapshotMetadata({market,cache}) {
   check(()=>assert.equal(s.coverage.by_quality.future_quality,1));
   check(()=>assert.equal(market.snapshotMetadata([{quality:'unavailable',fetched_at:null}],at).fetched_at,null));
   check(()=>assert.equal(market.snapshotMetadata([],at).coverage.total,0));
+  const flags = market.snapshotMetadata([{quality:'degraded', degraded:true, stale:true, instrument_changed:true}]).quality_flags;
+  check(()=>assert.deepEqual(flags,{instrument_changed:1, stale:1, degraded_cache:1}));
+  const oldCFD=market.presentMetric({id:'brent',value:80,symbol:'BZ=F',instrument_id:'brent_sina_cfd'});
+  check(()=>assert.deepEqual([oldCFD.symbol,oldCFD.actual_symbol,oldCFD.requested_symbol],['hf_OIL','hf_OIL','BZ=F']));
+  check(()=>assert.equal(market.presentMetric({id:'brent',value:null,symbol:'BZ=F'}).actual_symbol,null));
   // Exercise actual snapshot + durable cache, not just the aggregation helper.
   const saved=new Map(),backend={read:async key=>saved.get(key)??null,write:async record=>saved.set(record.key,record)};
   for(const [i,item] of market.catalog.entries()){

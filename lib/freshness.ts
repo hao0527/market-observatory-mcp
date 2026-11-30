@@ -5,7 +5,8 @@ export const calendarPolicy={
   treasury:{years:[2026],source:'https://www.sifma.org/resources/general/holiday-schedule',publication_check:'18:30 America/New_York (conservative application threshold, not an official release SLA)'},
   japan:{years:[2026,2027],timezone:'Asia/Tokyo',sessions:['09:00-11:30','12:30-15:30'],source:'https://www.jpx.co.jp/english/corporate/about-jpx/calendar/'},
   korea:{years:[],timezone:'Asia/Seoul',regular_hours:'09:00-15:30',calendar_verified:false,source:'https://global.krx.co.kr/contents/GLB/06/0602/0602010201/GLB0602010201T1.jsp',note:'未完整核实年度休市及特别开市时刻；仅确认同日报价年龄，不以工作日推定开市'},
-  limitations:['不推测临时休市；日历覆盖之外返回unknown。','美债18:30检查线为应用保守阈值，非官方发布时间承诺。','黄金与布油仅按周末及报价年龄提示，未验证交易商/ICE节假日日历。','沪深北优先采用腾讯marketStat；个股停牌不可从市场状态推定。'],
+  brent:{venue:'NYMEX',product:'BZ',timezone:'America/Chicago',regular_hours:'Sun 17:00 to Fri 16:00 CT; Mon–Thu break 16:00–17:00 CT',source:'https://www.cmegroup.com/markets/energy/crude-oil/brent-crude-oil-last-day.contractSpecs.html',calendar_verified:false,cfd_session:'unknown'},
+  limitations:['不推测临时休市；日历覆盖之外返回unknown。','美债18:30检查线为应用保守阈值，非官方发布时间承诺。','黄金按周末及报价年龄提示。布油BZ使用CME常规时段，未验证特殊休市；新浪CFD仅判断供应商报价年龄。','沪深北优先采用腾讯marketStat；个股停牌不可从市场状态推定。'],
 };
 const equityHolidays:Record<string,string[]>={
  '2026':['01-01','01-19','02-16','04-03','05-25','06-19','07-03','09-07','11-26','12-25'],
@@ -22,6 +23,45 @@ function local(ms:number,tz:string){const parts=new Intl.DateTimeFormat('en-CA',
 function previousDate(date:string){return new Date(Date.parse(date+'T12:00:00Z')-86400000).toISOString().slice(0,10)}
 function trading(date:string,holidays:Record<string,string[]>):boolean|null{const days=holidays[date.slice(0,4)];if(!days)return null;const dow=new Date(date+'T12:00:00Z').getUTCDay();return dow!==0&&dow!==6&&!days.includes(date.slice(5))}
 function priorSession(date:string,holidays:Record<string,string[]>):string|null {let d=previousDate(date);for(let i=0;i<12;i++,d=previousDate(d)){const open=trading(d,holidays);if(open===null)return null;if(open)return d}return null}
+function shiftDate(date:string, days:number){
+ return new Date(Date.parse(date+'T12:00:00Z')+days*86400000).toISOString().slice(0,10);
+}
+
+/** CME BZ session dates roll at 17:00 Central. Vendor market_date can be the previous civil date. */
+function brentFreshness(q:any, now:number, asOf:number|null, age:number|null){
+ const delay=Number.isFinite(q.provider_delay_minutes)&&q.provider_delay_minutes>=0?q.provider_delay_minutes:null;
+ const limit=delay===null?1800:(delay+5)*60;
+ const timing={age_seconds:age===null?null:Math.max(0,age),age_limit_seconds:limit,provider_delay_minutes:delay,calendar_verified:false};
+ if(q.instrument_id==='brent_sina_cfd'||q.quote_kind==='commodity_cfd'){
+  const old=age!==null&&age>limit;
+  return {...timing,status:age===null?'unknown':old?'suspect_stale':'recent_quote',market_timezone:null,expected_date:null,session_status:'unknown',
+   reason:age===null?'CFD缺少报价时间':old?'CFD供应商更新时间超过应用阈值，交易商时段未核实':'仅确认CFD供应商更新时间；交易商时段未核实',stale:old};
+ }
+ const tz='America/Chicago', here=local(now,tz);
+ const dow=new Date(here.date+'T12:00:00Z').getUTCDay();
+ const weekend=dow===6||(dow===0&&here.minute<1020)||(dow===5&&here.minute>=960);
+ const maintenance=!weekend&&here.minute>=960&&here.minute<1020;
+ const closed=weekend||maintenance;
+ const lastDate=weekend?shiftDate(here.date,-((dow+2)%7)):here.date;
+ const expected=closed?lastDate:here.minute>=1020?shiftDate(here.date,1):here.date;
+ const base={...timing,market_timezone:tz,expected_date:expected,expected_date_semantics:'regular_cme_session_label',session_status:weekend?'regular_weekend':maintenance?'regular_maintenance':'regular_trading',calendar_scope:'regular_hours_only'};
+ if(asOf===null||age===null)return {...base,status:'unknown',reason:'未取得期货行情时间',stale:false};
+ const quote=local(asOf,tz);
+ if(closed){
+  // A quote near the scheduled close can be retained. A holiday may have closed early.
+  const atClose=quote.date===lastDate&&quote.minute<=960&&quote.minute>=960-limit/60;
+  const old=quote.date<lastDate;
+  return {...base,status:atClose?'latest_session':old?'suspect_stale':'unknown',stale:old,
+   reason:atClose?'常规休市，保留接近上一时段收盘的报价':old?'报价日期早于常规最近收盘日，特殊休市未核实':'常规休市，无法核实特别收盘时间或末笔报价'};
+ }
+ const startDate=shiftDate(expected,-1);
+ const precedesOpen=quote.date<startDate||(quote.date===startDate&&quote.minute<1020);
+ const justOpened=here.minute>=1020&&(here.minute-1020)*60<limit;
+ if(precedesOpen&&justOpened)return {...base,status:'awaiting_update',reason:'常规重新开盘宽限期，仍是上一时段报价',stale:true};
+ const old=precedesOpen||age>limit;
+ return {...base,status:old?'suspect_stale':'recent_quote',stale:old,
+  reason:old?'常规交易时段内，报价早于本时段或超过年龄阈值；特殊休市未核实':'按CME常规时段和供应商报价时间判断，特殊休市未核实'};
+}
 export function freshness(q:any,kind:'equity'|'asian_equity'|'treasury'|'commodity'|'security',now=Date.now()) {
  const asOf=q.as_of?Date.parse(q.as_of):null;
  const age=asOf!==null&&Number.isFinite(asOf)?Math.round((now-asOf)/1000):null;
@@ -60,6 +100,7 @@ export function freshness(q:any,kind:'equity'|'asian_equity'|'treasury'|'commodi
    return {status:old?'stale':state==='trading'?'current':state==='unknown'?'unknown':'latest_session',expected_date:null,reason:old?'交易中报价超过5分钟或已超过96小时':state==='unknown'?'市场状态未知，不能确认时效':'依据供应商市场状态；不代表个股未停牌',stale:old,age_seconds:Math.max(0,age)};
  }
  if(kind==='commodity'){
+   if(q.id==='brent'||q.instrument_id==='brent_sina_cfd'||q.instrument_id==='brent_front_month_continuous'||(q.exchange==='NYMEX'&&q.instrument_id?.startsWith('nymex_bz_')))return brentFreshness(q,now,asOf,age);
    if(age===null)return {status:'unknown',expected_date:null,reason:'缺少报价时间',stale:false,age_seconds:null};
    const ny=local(now,'America/New_York');const dow=new Date(ny.date+'T12:00:00Z').getUTCDay();
    const weekend=(dow===5&&ny.minute>=17*60)||dow===6||(dow===0&&ny.minute<18*60);
