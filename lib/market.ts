@@ -6,7 +6,7 @@ import {independentBrentHistory,selectBrentFallback,yahooBrentCode} from './bren
 import {goldQuote} from './gold';
 import {fetchText,fetchJson,dataIssue,DataError} from './upstream';
 import {loadQuote} from './quote-cache';
-import {qualifyQuote} from './freshness';
+import {historyTradingDay,qualifyQuote} from './freshness';
 import {volatilityDaily,qualifyVolatility,volatilityDateConsistency} from './volatility';
 export const catalog=[
  {id:'vix',name:'VIX',group:'波动率',symbol:'^VIX',unit:'点',kind:'equity'},
@@ -50,10 +50,77 @@ export function yahooQuote(data:any,expectedSymbol?:string){
  return {value,as_of:new Date(time*1000).toISOString(),market_date:day,source_timezone:tz,previous_close:previous,previous_date:prior?.date??null,change:previous===null?null:value-previous,change_percent:previous?((value/previous)-1)*100:null,change_unit:'absolute_and_percent',change_basis:'same_provider_previous_close',change_reference:{kind:'previous_close',value:previous,date:prior?.date??null},history,quote_source_history_supported:true,provider_session:m.currentTradingPeriod?.regular?{start:m.currentTradingPeriod.regular.start,end:m.currentTradingPeriod.regular.end,source:'Yahoo Finance'}:null,exchange:m.fullExchangeName??null};
 }
 function treasuryUrl(year:number){return `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/${year}/all?type=daily_treasury_yield_curve&page&_format=csv`}
-async function treasuryText(){
- const year=new Date().getUTCFullYear(),url=treasuryUrl(year);const r=await fetchText(url,{timeoutMs:10000});let text=r.text;
- if(treasuryHistory(text,'2 Yr').length<2){const previous=await fetchText(treasuryUrl(year-1),{timeoutMs:10000});text+='\n'+previous.text.split(/\r?\n/).slice(1).join('\n')}
- return {text,url,attempts:r.attempts};
+export function curveCsv(xml:string){
+ const rows=['Date,2 Yr,10 Yr,30 Yr'];
+ for(const [entry] of xml.matchAll(/<entry\b[^>]*>[\s\S]*?<\/entry>/g)){
+  const field=(name:string)=>entry.match(new RegExp('<d:'+name+'(?:\\s[^>]*)?>([^<]*)</d:'+name+'>'))?.[1].trim();
+  const date=field('NEW_DATE')?.match(/^(\d{4})-(\d\d)-(\d\d)(?:T|$)/);
+  const values=[2,10,30].map(n=>field('BC_'+n+'YEAR'));
+  if(date&&values.every(v=>v&&Number.isFinite(Number(v))&&Number(v)>0))
+   rows.push([date[2]+'/'+date[3]+'/'+date[1],...values].join(','));
+ }
+ return rows.join('\n');
+}
+export async function treasuryText(){
+ const year=new Date(Date.now()).getUTCFullYear();
+ const xml=(y:number)=>'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value='+y;
+ const fred='https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2,DGS10,DGS30&cosd='+(year-1)+'-12-01';
+ const errors=[];
+ for(const url of [xml(year),treasuryUrl(year),fred]){
+  try{
+   const read=async(u:string)=>fetchText(u,{timeoutMs:4000,attempts:1});
+   const r=await read(url);
+   const decode=(raw:string)=>{
+    if(url===xml(year))return curveCsv(raw);
+    if(url!==fred)return raw;
+    const [head,...rows]=csvRows(raw);
+    const cols=['DGS2','DGS10','DGS30'].map(k=>head?.indexOf(k)??-1);
+    return ['Date,2 Yr,10 Yr,30 Yr',...rows.map(row=>[
+     row[0].replace(/^(\d{4})-(\d\d)-(\d\d)$/,'$2/$3/$1'),...cols.map(i=>row[i])
+    ].join(','))].join('\n');
+   };
+   let text=decode(r.text);
+   if(url!==fred&&new Date(Date.now()).getUTCMonth()===0&&treasuryHistory(text,'2 Yr').length<22){
+    const prior=await read(url===xml(year)?xml(year-1):treasuryUrl(year-1));
+    text+='\n'+decode(prior.text).split(/\r?\n/).slice(1).join('\n');
+   }
+   const series=['2 Yr','10 Yr','30 Yr'].map(k=>treasuryHistory(text,k));
+   const date=series[0].at(-1)?.date;
+   if(!date||date>dateIn(Date.now()/1000,'America/New_York')||series.some(h=>h.length<2||h.at(-1)?.date!==date)||(url!==fred&&qualifyQuote({market_date:date,as_of:null},'treasury').stale))
+    throw new Error('收益率曲线过期或不完整');
+   return {text,url,attempts:r.attempts,source:url===fred?'FRED':'U.S. Treasury',fallback_used:errors.length>0,primary_error:errors[0]??null};
+  }catch(e){errors.push(dataIssue(e,url))}
+ }
+ throw new DataError({...errors[0],causes:errors});
+}
+
+// Worker-local backoff. Other instruments and dated futures remain independent.
+let brentResume=0;
+function reportChecks(q:any){
+ const eligible=q.quality==='available'&&!q.stale&&!q.degraded&&Number.isFinite(q.value);
+ const age=Math.floor((Date.now()-Date.parse(q.as_of))/1000);
+ const extra:any={usable_for_report:eligible&&(q.kind!=='treasury'||q.market_date===q.expected_last_completed_date)};
+ if(q.kind==='asian_equity'){
+  extra.quote_age_seconds=Number.isFinite(age)&&age>=0?age:null;
+  extra.delay_level=extra.quote_age_seconds===null?'unknown':age>=900?'15m_or_more':age>=300?'5_to_15m':'under_5m';
+  if(extra.quote_age_seconds===null)extra.usable_for_report=false;
+ }
+ if(['sp500','nasdaq','dow','sox'].includes(q.id)){
+  const day=q.market_date;
+  const valid=!!day&&day===q.expected_last_completed_date&&historyTradingDay(day,'America/New_York','equity')===true;
+  let prior=null;
+  for(let i=1;valid&&i<=12;i++){
+   const d=new Date(Date.parse(day+'T12:00:00Z')-86400000*i).toISOString().slice(0,10);
+   const open=historyTradingDay(d,'America/New_York','equity');
+   if(open===null)break;
+   if(open){prior=d;break}
+  }
+  const prev=valid&&!!prior&&q.previous_close>0&&q.previous_date===prior&&q.history?.some((p:any)=>p.date===prior&&p.value===q.previous_close)===true;
+  const change=prev&&Number.isFinite(q.change_percent)&&Math.abs(q.change_percent-100*(q.value/q.previous_close-1))<0.01;
+  Object.assign(extra,{market_date_verified:valid,previous_close_verified:prev,change_verified:change,
+   usable_for_report:eligible&&valid,change_usable_for_report:eligible&&change});
+ }
+ return extra;
 }
 function metricLoader(item:Metric,sharedTreasury:()=>Promise<Awaited<ReturnType<typeof treasuryText>>>,sinaShared?:()=>Promise<string>,asianShared?:()=>Promise<any>) {
  return async()=>{
@@ -61,11 +128,12 @@ function metricLoader(item:Metric,sharedTreasury:()=>Promise<Awaited<ReturnType<
   if(item.id==='vix'||item.id==='vxn')result=await volatilityDaily(item.id);
   else if(item.kind==='treasury'){
    const t=await sharedTreasury(),history=treasuryHistory(t.text,item.symbol),last=history.at(-1),previous=history.at(-2);if(!last)throw new DataError({code:'INVALID_RESPONSE',message:'无有效收益率',retryable:false,source_url:t.url});
-   result={value:last.value,as_of:null,market_date:last.date,source_timezone:'America/New_York',previous_close:previous?.value??null,previous_date:previous?.date??null,change:previous?(last.value-previous.value)*100:null,change_percent:null,change_unit:'bp',change_basis:'same_provider_previous_daily_yield',change_reference:{kind:'previous_daily_yield',value:previous?.value??null,date:previous?.date??null},history:history.slice(-22),source:'U.S. Treasury',source_url:t.url,data_type:'official_daily_par_yield',quote_kind:'daily_par_yield',instrument_id:item.id,delay:'日终公布；非盘中成交收益率',fetch_attempts:t.attempts};
+   result={value:last.value,as_of:null,market_date:last.date,source_timezone:'America/New_York',previous_close:previous?.value??null,previous_date:previous?.date??null,change:previous?(last.value-previous.value)*100:null,change_percent:null,change_unit:'bp',change_basis:'same_provider_previous_daily_yield',change_reference:{kind:'previous_daily_yield',value:previous?.value??null,date:previous?.date??null},history:history.slice(-22),source:t.source,fallback_used:t.fallback_used,primary_error:t.primary_error,source_url:t.url,data_type:'official_daily_par_yield',quote_kind:'daily_par_yield',instrument_id:item.id,delay:'日终公布；非盘中成交收益率',fetch_attempts:t.attempts};
   }else if(item.id==='gold')result=await goldQuote();
   else{
    let url=`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(item.symbol)}?interval=1d&range=1mo`;let q:any,parsed:any,fallback=false;
    try{
+    if(item.id==='brent'&&Date.now()<brentResume)throw new DataError({code:'COOLDOWN',message:'Yahoo限流冷却中',retryable:true,source_url:url});
     try{q=await fetchJson(url);parsed=yahooQuote(q.data,item.symbol)}catch(error){if(dataIssue(error).http_status===429)throw error;url=url.replace('query1.','query2.');q=await fetchJson(url,{attempts:1});parsed=yahooQuote(q.data,item.symbol);fallback=true}
     result={...parsed,source:'Yahoo Finance',source_url:url,data_type:item.id==='brent'?'front_month_futures_quote':'index_quote',quote_kind:item.id==='brent'?'continuous_front_month_futures':'index',instrument_id:item.id==='brent'?'brent_front_month_continuous':item.id,instrument_changed:false,provider_symbol:item.symbol,market_timezone:'market_timezone'in item?item.market_timezone:parsed.source_timezone,delay:'可能延迟；不承诺交易所实时行情',fetch_attempts:q.attempts,endpoint_fallback:fallback,...(item.id==='brent'?{contract_code:yahooBrentCode(q.data.chart.result[0].meta),contract_expiry:null,provider_delay_minutes:Number.isFinite(q.data.chart.result[0].meta.exchangeDataDelayedBy)&&q.data.chart.result[0].meta.exchangeDataDelayedBy>=0?q.data.chart.result[0].meta.exchangeDataDelayedBy:null,contract_mapping:'continuous_front_month',contract_note:'BZ=F近月连续报价，非官方结算价；换月可能影响涨跌比较'}:{})};
     if(item.id==='brent'&&qualifyQuote({...result,id:'brent'},'commodity').stale){
@@ -78,7 +146,7 @@ function metricLoader(item:Metric,sharedTreasury:()=>Promise<Awaited<ReturnType<
       if(Date.parse(candidate.as_of)>Date.parse(result.as_of))result={...candidate,fallback_used:true,primary_error:{code:'STALE_QUOTE',message:'Yahoo报价较旧，采用已核实同一指数的较新备用报价',retryable:false,source_url:url},source_transition:{...candidate.source_transition,reason:'newer_quote_available'}};
      }catch(error){result.backup_error=dataIssue(error)}
     }
-   }catch(error){const issue=dataIssue(error,url);result=item.id==='brent'?await selectBrentFallback(null,issue,()=>backupQuote('brent',issue,sinaShared)):item.kind==='asian_equity'?{...parseAsianIndex(await(asianShared?asianShared():fetchAsianBatch()),item.id),fallback_used:true,primary_error:dataIssue(error)}:await backupQuote(item.id,dataIssue(error),sinaShared)}
+   }catch(error){const issue=dataIssue(error,url);if(item.id==='brent'&&issue.http_status===429)brentResume=Date.now()+120000;result=item.id==='brent'?await selectBrentFallback(null,issue,()=>backupQuote('brent',issue,sinaShared)):item.kind==='asian_equity'?{...parseAsianIndex(await(asianShared?asianShared():fetchAsianBatch()),item.id),fallback_used:true,primary_error:dataIssue(error)}:await backupQuote(item.id,dataIssue(error),sinaShared)}
   }
   return {...item,...result,fetched_at:(item.id==='vix'||item.id==='vxn')?result.fetched_at:new Date().toISOString()};
  };
@@ -94,12 +162,13 @@ function brentSymbols(metric:any) {
 export function presentMetric(metric:any,includeHistory=false,includeRaw=false){
  const quote = metric.id === 'brent' ? brentSymbols(metric) : metric;
  const result={...historyState(temporalMetadata(quote),includeHistory||metric.history_requested===true),history_included:includeHistory};
+ Object.assign(result,reportChecks(result));
  if(!includeHistory)delete result.history;
  if(!includeRaw){delete result.raw_fields;delete result.raw_history_fields}
  return result;
 }
 async function getMetric(item:Metric,refresh:boolean,shared:()=>Promise<Awaited<ReturnType<typeof treasuryText>>>,sinaShared?:()=>Promise<string>,asianShared?:()=>Promise<any>){
- try{const vol=item.id==='vix'||item.id==='vxn';const saved=await loadQuote(vol?'global-daily-close-v1:'+item.id:'global:'+item.id,metricLoader(item,shared,sinaShared,asianShared),{refresh,...(vol?{cacheFresh:(p:any,age:number)=>p.daily_close_contract_version===1&&age<60000,acceptReplacement:(p:any,n:any)=>!(p.quote_kind==='daily_index_close'&&p.market_date>n.market_date)}:{})});const q=qualifyQuote(saved,item.kind);return temporalMetadata(vol?qualifyVolatility(q):q)}
+ try{const vol=item.id==='vix'||item.id==='vxn';const saved=await loadQuote(vol?'global-daily-close-v1:'+item.id:'global:'+item.id,metricLoader(item,shared,sinaShared,asianShared),{refresh,...(item.kind==='treasury'?{acceptReplacement:(p:any,n:any)=>n.market_date>=p.market_date}:{}),...(vol?{cacheFresh:(p:any,age:number)=>p.daily_close_contract_version===1&&age<60000,acceptReplacement:(p:any,n:any)=>!(p.quote_kind==='daily_index_close'&&p.market_date>n.market_date)}:{})});const q=qualifyQuote(saved,item.kind);return temporalMetadata(vol?qualifyVolatility(q):q)}
  catch(error){const issue=dataIssue(error);return temporalMetadata({...item,value:null,change:null,change_percent:null,quality:'unavailable',error:issue.message,upstream_error:issue,fetched_at:null,retrieved_at:new Date().toISOString(),history:[],history_supported:false,stale:false})}
 }
 /** Bundle timestamps describe the saved metric records, never the cache delivery clock. */
