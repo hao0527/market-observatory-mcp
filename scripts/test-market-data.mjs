@@ -52,6 +52,21 @@ try {
   const timeMeta=await import(pathToFileURL(join(dir,'time-metadata.mjs')));
   const historyQuality=await import(pathToFileURL(join(dir,'history.mjs')));
   const market = await import(pathToFileURL(join(dir,'market.mjs')));
+  {
+    Date.now=()=>Date.parse('2026-12-07T01:15:00Z');
+    const xml=['03','04'].map(day=>`<entry><d:NEW_DATE>2026-12-${day}T00:00:00</d:NEW_DATE><d:BC_2YEAR m:type="Edm.Double">4.11</d:BC_2YEAR><d:BC_10YEAR>4.22</d:BC_10YEAR><d:BC_30YEAR>4.33</d:BC_30YEAR></entry>`).join('');
+    globalThis.fetch=async()=>new Response(xml);
+    assert.equal(market.treasuryHistory((await market.treasuryText()).text,'10 Yr').at(-1).value,4.22);
+    globalThis.fetch=async url=>url.includes('fredgraph')?new Response('observation_date,DGS2,DGS10,DGS30\n2026-12-03,4,5,6\n2026-12-04,4,5,6'):new Response('',{status:404});
+    assert.equal((await market.treasuryText()).source,'FRED');
+    const quote={quality:'available',value:101,market_date:'2026-12-04',source:'Sina',previous_close:100,previous_date:null,change_percent:1,history:[]};
+    const us=market.presentMetric({...market.catalog.find(x=>x.id==='sp500'),...quote});
+    assert.equal(us.market_date_verified,true);
+    assert.equal(us.change_usable_for_report,false);
+    const jp=market.presentMetric({...market.catalog.find(x=>x.id==='nikkei225'),...quote,market_date:'2026-12-07',as_of:'2026-12-07T01:00:00Z'});
+    assert.equal(jp.delay_level,'15m_or_more');
+    Date.now=realNow;globalThis.fetch=realFetch;
+  }
   await testBrentProvider(await import(pathToFileURL(join(dir,'brent-futures.mjs'))),market,cache);
   const volatility = await import(pathToFileURL(join(dir,'volatility.mjs')));
   const upstream = await import(pathToFileURL(join(dir,'upstream.mjs')));
